@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -134,6 +135,18 @@ func (s *Session) IsClosed() bool {
 	default:
 		return false
 	}
+}
+
+// shutdownError returns the underlying error that caused the session to shut
+// down. It returns nil if the session is still open or was closed cleanly with
+// Close.
+func (s *Session) shutdownError() error {
+	s.shutdownErrLock.Lock()
+	defer s.shutdownErrLock.Unlock()
+	if s.shutdownErr == nil || errors.Is(s.shutdownErr, ErrSessionShutdown) {
+		return nil
+	}
+	return s.shutdownErr
 }
 
 // CloseChan returns a read-only channel which is closed as

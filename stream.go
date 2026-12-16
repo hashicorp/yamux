@@ -39,6 +39,10 @@ type Stream struct {
 	state     streamState
 	stateLock sync.Mutex
 
+	// remoteClosed is set once the remote side sends a FIN. Reads on such a
+	// stream complete with io.EOF instead of surfacing session errors.
+	remoteClosed bool
+
 	recvBuf  *bytes.Buffer
 	recvLock sync.Mutex
 
@@ -101,6 +105,11 @@ func (s *Stream) StreamID() uint32 {
 // should not be called from multiple goroutines. Multiple Read goroutines would
 // receive different chunks of data from the Stream and be unable to reassemble
 // them in order or along message boundaries, and may encounter deadlocks.
+//
+// Read returns io.EOF when the remote side closes the stream, after any
+// buffered data has been read. If the session shuts down with an underlying
+// connection error, Read returns that error instead, unless the remote side
+// already closed the stream.
 func (s *Stream) Read(b []byte) (n int, err error) {
 	defer asyncNotify(s.recvNotifyCh)
 START:
@@ -116,7 +125,13 @@ START:
 		s.recvLock.Lock()
 		if s.recvBuf == nil || s.recvBuf.Len() == 0 {
 			s.recvLock.Unlock()
+			remoteClosed := s.remoteClosed
 			s.stateLock.Unlock()
+			if !remoteClosed {
+				if err := s.session.shutdownError(); err != nil {
+					return 0, err
+				}
+			}
 			return 0, io.EOF
 		}
 		s.recvLock.Unlock()
@@ -170,6 +185,9 @@ WAIT:
 // Write is used to write to the stream. It is safe to call Write, Read, and/or
 // Close concurrently with each other, but calls to Write are not reentrant and
 // should not be called from multiple goroutines.
+//
+// If the session shuts down with an underlying connection error, Write returns
+// that error.
 func (s *Stream) Write(b []byte) (n int, err error) {
 	s.sendLock.Lock()
 	defer s.sendLock.Unlock()
@@ -194,9 +212,13 @@ START:
 	s.stateLock.Lock()
 	switch s.state {
 	case streamLocalClose:
-		fallthrough
+		s.stateLock.Unlock()
+		return 0, ErrStreamClosed
 	case streamClosed:
 		s.stateLock.Unlock()
+		if err := s.session.shutdownError(); err != nil {
+			return 0, err
+		}
 		return 0, ErrStreamClosed
 	case streamReset:
 		s.stateLock.Unlock()
@@ -223,6 +245,11 @@ START:
 		if errors.Is(err, ErrSessionShutdown) || errors.Is(err, ErrConnectionWriteTimeout) {
 			// Message left in ready queue, header re-use is unsafe.
 			s.sendHdr = header(make([]byte, headerSize))
+		}
+		if errors.Is(err, ErrSessionShutdown) {
+			if shutdownErr := s.session.shutdownError(); shutdownErr != nil {
+				err = shutdownErr
+			}
 		}
 		return 0, err
 	}
@@ -448,9 +475,11 @@ func (s *Stream) processFlags(flags uint16) error {
 			fallthrough
 		case streamEstablished:
 			s.state = streamRemoteClose
+			s.remoteClosed = true
 			s.notifyWaiting()
 		case streamLocalClose:
 			s.state = streamClosed
+			s.remoteClosed = true
 			closeStream = true
 			s.notifyWaiting()
 		default:
