@@ -987,6 +987,96 @@ func TestHalfCloseSessionShutdown(t *testing.T) {
 	}
 }
 
+// TestStream_SessionError asserts that stream reads and writes surface the
+// underlying connection error that caused the session to shut down, instead
+// of returning io.EOF or ErrStreamClosed.
+func TestStream_SessionError(t *testing.T) {
+	underlyingErr := errors.New("underlying connection error")
+
+	// newBrokenSession returns a client and server session connected over a
+	// pipe, along with the server's connection that tests can break.
+	newBrokenSession := func(t *testing.T) (*Session, *Session, *pipeConn) {
+		conf := testConfNoKeepAlive()
+		clientConn, serverConn := testConnPipe(t)
+		client, server := testClientServerConfig(t, clientConn, serverConn, conf, conf.Clone())
+		return client, server, serverConn.(*pipeConn)
+	}
+
+	// breakConn makes the client's receive loop fail with underlyingErr and
+	// waits until the session has shut down, which force closes its streams.
+	breakConn := func(t *testing.T, client *Session, serverConn *pipeConn) {
+		serverConn.writer.CloseWithError(underlyingErr)
+		select {
+		case <-client.CloseChan():
+		case <-time.After(time.Second):
+			t.Fatal("timeout waiting for session shutdown")
+		}
+		// Close blocks until the first shutdown completes.
+		if err := client.Close(); err != nil {
+			t.Fatalf("err: %v", err)
+		}
+	}
+
+	// openStream opens a stream on the client session and accepts it on the
+	// server session.
+	openStream := func(t *testing.T, client, server *Session) (*Stream, *Stream) {
+		stream, err := client.OpenStream()
+		if err != nil {
+			t.Fatalf("err: %v", err)
+		}
+		serverStream, err := server.AcceptStream()
+		if err != nil {
+			t.Fatalf("err: %v", err)
+		}
+		return stream, serverStream
+	}
+
+	t.Run("Read", func(t *testing.T) {
+		client, server, serverConn := newBrokenSession(t)
+		stream, _ := openStream(t, client, server)
+
+		breakConn(t, client, serverConn)
+
+		buf := make([]byte, 4)
+		if _, err := stream.Read(buf); !errors.Is(err, underlyingErr) {
+			t.Fatalf("expected read error %v; got %v", underlyingErr, err)
+		}
+	})
+
+	t.Run("Write", func(t *testing.T) {
+		client, server, serverConn := newBrokenSession(t)
+		stream, _ := openStream(t, client, server)
+
+		breakConn(t, client, serverConn)
+
+		if _, err := stream.Write([]byte("hello")); !errors.Is(err, underlyingErr) {
+			t.Fatalf("expected write error %v; got %v", underlyingErr, err)
+		}
+	})
+
+	t.Run("RemoteClosed", func(t *testing.T) {
+		client, server, serverConn := newBrokenSession(t)
+		stream, serverStream := openStream(t, client, server)
+
+		// The remote side closes its side of the stream, so reads finish
+		// with io.EOF.
+		if err := serverStream.Close(); err != nil {
+			t.Fatalf("err: %v", err)
+		}
+		buf := make([]byte, 4)
+		if _, err := stream.Read(buf); err != io.EOF {
+			t.Fatalf("expected EOF; got %v", err)
+		}
+
+		// The session failing afterwards should not change the EOF.
+		breakConn(t, client, serverConn)
+
+		if _, err := stream.Read(buf); err != io.EOF {
+			t.Fatalf("expected EOF; got %v", err)
+		}
+	})
+}
+
 func TestReadDeadline(t *testing.T) {
 	client, server := testClientServer(t)
 
