@@ -1725,6 +1725,77 @@ func TestSession_ConnectionWriteTimeout(t *testing.T) {
 	drainErrorsUntil(t, errCh, 2, 0, "")
 }
 
+func TestStreamWriteDeadlineWhileWaitingForConnection(t *testing.T) {
+	conf := testConfNoKeepAlive()
+	conf.ConnectionWriteTimeout = 250 * time.Millisecond
+
+	clientConn, serverConn := testConnPipe(t)
+	client, server := testClientServerConfig(t, clientConn, serverConn, conf, conf.Clone())
+
+	stream, err := client.OpenStream()
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+
+	stream2, err := server.AcceptStream()
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	defer func() { _ = stream2.Close() }()
+
+	conn := clientConn.(*pipeConn)
+	writeErrCh := stream.sendErr
+	conn.writeBlocker.Lock()
+	if err := stream.SetWriteDeadline(time.Now().Add(25 * time.Millisecond)); err != nil {
+		conn.writeBlocker.Unlock()
+		t.Fatalf("err: %v", err)
+	}
+
+	n, err := stream.Write([]byte("hello"))
+	conn.writeBlocker.Unlock()
+	if n != 0 {
+		t.Fatalf("expected no bytes written; got %d", n)
+	}
+	if err != ErrTimeout {
+		t.Fatalf("expected ErrTimeout; got %v", err)
+	}
+	if stream.sendErr == writeErrCh {
+		t.Fatal("expected the timed-out send error channel to be replaced")
+	}
+
+	if err := stream2.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	buf := make([]byte, len("hello"))
+	if n, err := stream2.Read(buf); err != nil || string(buf[:n]) != "hello" {
+		t.Fatalf("expected timed-out payload to finish sending; read %q, err: %v", buf[:n], err)
+	}
+
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	oldWriteErrTimer := time.NewTimer(time.Second)
+	defer oldWriteErrTimer.Stop()
+	for len(writeErrCh) == 0 {
+		select {
+		case <-ticker.C:
+		case <-oldWriteErrTimer.C:
+			t.Fatal("timed out waiting for the queued send result")
+		}
+	}
+
+	conn.writeBlocker.Lock()
+	if err := stream.SetWriteDeadline(time.Now().Add(25 * time.Millisecond)); err != nil {
+		conn.writeBlocker.Unlock()
+		t.Fatalf("err: %v", err)
+	}
+	n, err = stream.Write([]byte("world"))
+	conn.writeBlocker.Unlock()
+	if n != 0 || err != ErrTimeout {
+		t.Fatalf("expected second write to time out; wrote %d bytes with err %v", n, err)
+	}
+}
+
 func TestCancelAccept(t *testing.T) {
 	_, server := testClientServer(t)
 

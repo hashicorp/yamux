@@ -391,6 +391,12 @@ func (s *Session) waitForSend(hdr header, body []byte) error {
 // potential shutdown. Since there's the expectation that sends can happen
 // in a timely manner, we enforce the connection write timeout here.
 func (s *Session) waitForSendErr(hdr header, body []byte, errCh chan error) error {
+	return s.waitForSendDeadline(hdr, body, errCh, nil)
+}
+
+// waitForSendDeadline waits to send a header with the connection write timeout
+// and, when non-nil, the stream write deadline.
+func (s *Session) waitForSendDeadline(hdr header, body []byte, errCh chan error, deadline <-chan time.Time) error {
 	t := timerPool.Get()
 	timer := t.(*time.Timer)
 	timer.Reset(s.config.ConnectionWriteTimeout)
@@ -410,6 +416,8 @@ func (s *Session) waitForSendErr(hdr header, body []byte, errCh chan error) erro
 		return ErrSessionShutdown
 	case <-timer.C:
 		return ErrConnectionWriteTimeout
+	case <-deadline:
+		return ErrTimeout
 	}
 
 	bodyCopy := func() {
@@ -417,10 +425,9 @@ func (s *Session) waitForSendErr(hdr header, body []byte, errCh chan error) erro
 			return // A nil body is ignored.
 		}
 
-		// In the event of session shutdown or connection write timeout,
-		// we need to prevent `send` from reading the body buffer after
-		// returning from this function since the caller may re-use the
-		// underlying array.
+		// In the event of session shutdown, connection write timeout, or
+		// stream write deadline, prevent `send` from reading the body buffer
+		// after returning since the caller may re-use the underlying array.
 		ready.mu.Lock()
 		defer ready.mu.Unlock()
 
@@ -441,6 +448,9 @@ func (s *Session) waitForSendErr(hdr header, body []byte, errCh chan error) erro
 	case <-timer.C:
 		bodyCopy()
 		return ErrConnectionWriteTimeout
+	case <-deadline:
+		bodyCopy()
+		return ErrTimeout
 	}
 }
 
