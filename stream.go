@@ -190,6 +190,9 @@ func (s *Stream) write(b []byte) (n int, err error) {
 	var flags uint16
 	var max uint32
 	var body []byte
+	var deadline <-chan time.Time
+	var deadlineTimer *time.Timer
+	var writeDeadline time.Time
 START:
 	s.stateLock.Lock()
 	switch s.state {
@@ -219,10 +222,18 @@ START:
 
 	// Send the header
 	s.sendHdr.encode(typeData, flags, s.id, max)
-	if err = s.session.waitForSendErr(s.sendHdr, body, s.sendErr); err != nil {
-		if errors.Is(err, ErrSessionShutdown) || errors.Is(err, ErrConnectionWriteTimeout) {
-			// Message left in ready queue, header re-use is unsafe.
+	deadline = nil
+	writeDeadline = s.writeDeadline.Load().(time.Time)
+	if !writeDeadline.IsZero() {
+		deadlineTimer = time.NewTimer(time.Until(writeDeadline))
+		defer deadlineTimer.Stop()
+		deadline = deadlineTimer.C
+	}
+	if err = s.session.waitForSendDeadline(s.sendHdr, body, s.sendErr, deadline); err != nil {
+		if errors.Is(err, ErrSessionShutdown) || errors.Is(err, ErrConnectionWriteTimeout) || errors.Is(err, ErrTimeout) {
+			// Message left in ready queue: header and error channel re-use is unsafe.
 			s.sendHdr = header(make([]byte, headerSize))
+			s.sendErr = make(chan error, 1)
 		}
 		return 0, err
 	}
@@ -236,7 +247,7 @@ START:
 WAIT:
 	var timeout <-chan time.Time
 	var timer *time.Timer
-	writeDeadline := s.writeDeadline.Load().(time.Time)
+	writeDeadline = s.writeDeadline.Load().(time.Time)
 	if !writeDeadline.IsZero() {
 		delay := time.Until(writeDeadline)
 		timer = time.NewTimer(delay)
